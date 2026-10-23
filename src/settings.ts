@@ -113,7 +113,10 @@ export interface SubagentsSettings {
    * agent type list, terse usage notes) for small/local models where tool-spec
    * tokens are expensive; "custom" reads `.pi/agent-tool-description.md`
    * (project, falling back to `<agentDir>/agent-tool-description.md`) with
-   * `{{placeholder}}` substitution — a missing/empty file falls back to "full".
+   * `{{placeholder}}` substitution — a missing/empty file falls back to "full";
+   * "progressive" reduces every subagent tool to a read-the-skill pointer with
+   * bare parameter schemas and one routing guideline, moving the full
+   * documentation into a per-session materialized `subagents` skill (ADR 0001).
    * The mode is read once at tool registration — changing it applies on the
    * next pi session.
    */
@@ -339,7 +342,7 @@ export interface SubagentsSettings {
   viewerMarkdown?: ViewerMarkdownMode;
 }
 
-export type ToolDescriptionMode = "full" | "compact" | "custom";
+export type ToolDescriptionMode = "full" | "compact" | "custom" | "progressive";
 
 /** Setter hooks used by applySettings to wire persisted values into in-memory state. */
 export interface SettingsAppliers {
@@ -375,7 +378,7 @@ export interface SettingsAppliers {
 export type SettingsEmit = (event: string, payload: unknown) => void;
 
 const VALID_JOIN_MODES: ReadonlySet<string> = new Set<JoinMode>(["async", "group", "smart"]);
-const VALID_TOOL_DESCRIPTION_MODES: ReadonlySet<string> = new Set<ToolDescriptionMode>(["full", "compact", "custom"]);
+const VALID_TOOL_DESCRIPTION_MODES: ReadonlySet<string> = new Set<ToolDescriptionMode>(["full", "compact", "custom", "progressive"]);
 const VALID_WIDGET_MODES: ReadonlySet<string> = new Set<WidgetMode>(["all", "background", "off"]);
 const VALID_VIEWER_MARKDOWN_MODES: ReadonlySet<string> = new Set<ViewerMarkdownMode>(["off", "assistant", "all"]);
 const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>(["model", "direct", "off"]);

@@ -28,6 +28,16 @@ import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { GroupJoinManager } from "./group-join.js";
 import { isolationParam, resolveAgentInvocationConfig, resolveJoinMode } from "./invocation-config.js";
+import {
+  AGENT_TOOL_GUIDELINES,
+  bareParams,
+  materializeSkillManual,
+  PROGRESSIVE_POINTER,
+  PROGRESSIVE_ROUTING_GUIDELINE,
+  PROGRESSIVE_SKILL_NAME,
+  renderToolReference,
+  WORKFLOW_TOOL_GUIDELINES,
+} from "./manual-layer.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
 import { describeModel, type ModelRegistry, resolveModel } from "./model-resolver.js";
@@ -1638,6 +1648,16 @@ export default function (pi: ExtensionAPI) {
     ? `\n- isolation: "worktree" gives the agent its own git worktree (removed on completion); changes land on a branch named in the result.`
     : "";
 
+  // ---- Progressive disclosure (ADR 0001) ----
+  // In "progressive" mode every subagent tool presents only the pointer
+  // sentence, parameter schemas keep their structure but lose their
+  // descriptions, snippets vanish, and the single routing guideline below
+  // replaces the per-tool bullets. The full documentation moves into the
+  // per-session materialized `subagents` skill — see the resources_discover
+  // handler near the end of this factory. Read once here, like the mode itself:
+  // flipping the setting applies on the next pi session.
+  const progressiveMode = getToolDescriptionMode() === "progressive";
+
   // Compact Agent tool description (#91, `toolDescriptionMode: "compact"`) —
   // the same load-bearing facts as the full version at ~75% fewer tokens, for
   // small/local models. Per-option details live in the param descriptions.
@@ -1747,18 +1767,11 @@ Terse command-style prompts produce shallow, generic work.
   // Held rather than registered inline: the mention clone reuses this exact
   // definition, so the agent it starts is an ordinary top-level spawn instead
   // of a second implementation that has to be kept in step with this one.
-  const agentTool = defineTool({
-    name: SUBAGENT_TOOL_NAMES.AGENT,
-    label: "Agent",
-    description: agentToolDescription,
-    promptSnippet: "Launch autonomous sub-agents for complex multi-step tasks",
-    promptGuidelines: [
-      "Use Agent with specialized agents when the task matches an agent type's description. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing — if you delegate research to a subagent, do not also perform the same searches yourself.",
-      "For broad codebase exploration or research, spawn Agent with an appropriate subagent_type (e.g. Explore). Otherwise use direct tools (read, grep, find) when the target is already known.",
-      "When an agent runs in the background, you will be notified on completion — do not poll or sleep waiting for it. Continue with other work instead.",
-      "Trust but verify: an agent's summary describes intent, not outcome. When an agent writes or edits code, check the actual changes before reporting work as done.",
-    ],
-    parameters: Type.Object({
+  //
+  // The parameter schema is a named const because progressive mode registers
+  // a description-stripped copy of it (`bareParams`) while the manual layer
+  // renders the full one into `references/Agent.md` — one source, three uses.
+  const agentToolParams = Type.Object({
       prompt: Type.String({
         description: "The task for the agent to perform.",
       }),
@@ -1813,7 +1826,19 @@ Terse command-style prompts produce shallow, generic work.
       ),
       ...isolationParam(isWorktreeIsolationEnabled()),
       ...scheduleParam,
-    }),
+    });
+
+  const agentTool = defineTool({
+    name: SUBAGENT_TOOL_NAMES.AGENT,
+    label: "Agent",
+    description: progressiveMode ? PROGRESSIVE_POINTER : agentToolDescription,
+    ...(progressiveMode
+      ? { promptGuidelines: [PROGRESSIVE_ROUTING_GUIDELINE] }
+      : {
+          promptSnippet: "Launch autonomous sub-agents for complex multi-step tasks",
+          promptGuidelines: AGENT_TOOL_GUIDELINES,
+        }),
+    parameters: progressiveMode ? bareParams(agentToolParams) : agentToolParams,
 
     // ---- Custom rendering: Claude Code style ----
 
@@ -2637,17 +2662,11 @@ Terse command-style prompts produce shallow, generic work.
   // Defined unconditionally, registered only when the feature is on — the same
   // shape the Agent tool uses. Keeping the definition out of the `if` means the
   // switch changes exactly one thing: whether pi is ever told about the tool.
-  const workflowTool = defineTool({
-    name: SUBAGENT_TOOL_NAMES.WORKFLOW,
-    label: "SubagentWorkflow",
-    description: renderToolDescriptionTemplate(fullWorkflowToolDescription),
-    promptSnippet: "Run a deterministic script that orchestrates many subagents",
-    promptGuidelines: [
-      "Use SubagentWorkflow when the number of agents depends on something discovered at runtime, when work flows through stages, or when findings should be independently verified. Use Agent for one delegated task or a handful you can name up front.",
-      "Prefer `pipeline` over `parallel` — a barrier costs wall-clock whenever the stages are unevenly sized.",
-      "A workflow runs in the background and notifies you when it finishes — do not poll or sleep waiting for it.",
-    ],
-    parameters: Type.Object({
+  // The description and schema are named consts because progressive mode
+  // registers pointer/bare copies while the manual layer renders the full ones
+  // into `references/SubagentWorkflow.md` (ADR 0001).
+  const workflowToolDescription = renderToolDescriptionTemplate(fullWorkflowToolDescription);
+  const workflowToolParams = Type.Object({
       script: Type.Optional(
         Type.String({
           maxLength: 524288,
@@ -2688,7 +2707,19 @@ Terse command-style prompts produce shallow, generic work.
       description: Type.Optional(
         Type.String({ description: "Ignored — set the workflow description in the script's `meta` block." }),
       ),
-    }),
+    });
+
+  const workflowTool = defineTool({
+    name: SUBAGENT_TOOL_NAMES.WORKFLOW,
+    label: "SubagentWorkflow",
+    description: progressiveMode ? PROGRESSIVE_POINTER : workflowToolDescription,
+    ...(progressiveMode
+      ? {}
+      : {
+          promptSnippet: "Run a deterministic script that orchestrates many subagents",
+          promptGuidelines: WORKFLOW_TOOL_GUIDELINES,
+        }),
+    parameters: progressiveMode ? bareParams(workflowToolParams) : workflowToolParams,
 
     renderCall(args, theme) {
       return new Text(
@@ -2961,13 +2992,11 @@ Terse command-style prompts produce shallow, generic work.
 
   // ---- get_subagent_result tool ----
 
-  registerToolReportingUsage(defineTool({
-    name: SUBAGENT_TOOL_NAMES.GET_RESULT,
-    label: "Get Agent Result",
-    description:
-      "Check status and retrieve a background agent's full result — its completion notification carries only a preview. Use the agent ID returned by Agent.",
-    promptSnippet: "Check status and retrieve results from a background agent",
-    parameters: Type.Object({
+  // Named consts for the same reason as the Agent tool's: progressive mode
+  // registers bare copies, the manual layer renders the full ones (ADR 0001).
+  const getResultToolDescription =
+    "Check status and retrieve a background agent's full result — its completion notification carries only a preview. Use the agent ID returned by Agent.";
+  const getResultToolParams = Type.Object({
       agent_id: Type.String({
         description: "The agent ID to check. The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`).",
       }),
@@ -2981,7 +3010,14 @@ Terse command-style prompts produce shallow, generic work.
           description: "If true, include the agent's full conversation (messages + tool calls). Default: false.",
         }),
       ),
-    }),
+    });
+
+  registerToolReportingUsage(defineTool({
+    name: SUBAGENT_TOOL_NAMES.GET_RESULT,
+    label: "Get Agent Result",
+    description: progressiveMode ? PROGRESSIVE_POINTER : getResultToolDescription,
+    ...(progressiveMode ? {} : { promptSnippet: "Check status and retrieve results from a background agent" }),
+    parameters: progressiveMode ? bareParams(getResultToolParams) : getResultToolParams,
     execute: async (_toolCallId, params, signal, _onUpdate, _ctx) => {
       const record = resolveAgentRef(params.agent_id);
       if (!record || !isTopLevelAgent(record)) {
@@ -3050,21 +3086,24 @@ Terse command-style prompts produce shallow, generic work.
 
   // ---- steer_subagent tool ----
 
-  registerToolReportingUsage(defineTool({
-    name: SUBAGENT_TOOL_NAMES.STEER,
-    label: "Steer Agent",
-    description:
-      "Send a steering message to a running agent. The message will interrupt the agent after its current tool execution " +
-      "and be injected into its conversation, allowing you to redirect its work mid-run. Only works on running agents.",
-    promptSnippet: "Send a steering message to redirect a running background agent",
-    parameters: Type.Object({
+  const steerToolDescription =
+    "Send a steering message to a running agent. The message will interrupt the agent after its current tool execution " +
+    "and be injected into its conversation, allowing you to redirect its work mid-run. Only works on running agents.";
+  const steerToolParams = Type.Object({
       agent_id: Type.String({
         description: "The agent ID to steer (must be currently running). The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`).",
       }),
       message: Type.String({
         description: "The steering message to send. This will appear as a user message in the agent's conversation.",
       }),
-    }),
+    });
+
+  registerToolReportingUsage(defineTool({
+    name: SUBAGENT_TOOL_NAMES.STEER,
+    label: "Steer Agent",
+    description: progressiveMode ? PROGRESSIVE_POINTER : steerToolDescription,
+    ...(progressiveMode ? {} : { promptSnippet: "Send a steering message to redirect a running background agent" }),
+    parameters: progressiveMode ? bareParams(steerToolParams) : steerToolParams,
     execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
       const record = resolveAgentRef(params.agent_id);
       if (!record || !isTopLevelAgent(record)) {
@@ -3984,9 +4023,9 @@ Write the file using the write tool. Only write the file, nothing else.`;
         {
           id: "toolDescriptionMode",
           label: "Tool description",
-          description: "Agent tool description sent to the LLM: full (rich, default), compact (~75% fewer tokens, for small/local models), or custom (.pi/agent-tool-description.md with {{placeholders}})",
+          description: "Subagent tool descriptions sent to the LLM: full (rich, default), compact (~75% fewer tokens, for small/local models), custom (.pi/agent-tool-description.md with {{placeholders}}), or progressive (pointer-only descriptions + a skill carrying the full docs; ~85% less resident prompt, ADR 0001)",
           currentValue: getToolDescriptionMode(),
-          values: ["full", "compact", "custom"],
+          values: ["full", "compact", "custom", "progressive"],
         },
       ];
     }
@@ -4289,6 +4328,41 @@ Write the file using the write tool. Only write the file, nothing else.`;
   pi.registerCommand("agents", {
     description: "Manage agents",
     handler: async (_args, ctx) => { await showAgentsMenu(ctx); },
+  });
+
+  // ---- Progressive disclosure: materialize + contribute the manual layer ----
+  // Fired by pi after session_start (and again on /reload) — exactly the
+  // per-session cadence the manual wants: references/Agent.md is rendered by
+  // the same builders that produced the full-mode description at registration,
+  // so the type-list snapshot inside the skill shares the registration-time
+  // freeze semantics instead of gaining new ones. Only the registration-time
+  // mode answer is honored here (not a live re-read), matching the setting's
+  // "applies on the next pi session" contract — a mid-session toggle must not
+  // contribute a manual for pointer tools or pointers for a documented tool.
+  let progressiveManualWarned = false;
+  pi.on("resources_discover", () => {
+    if (!progressiveMode) return;
+    const skillDir = join(getAgentDir(), "cache", "pi-subagents-skill", PROGRESSIVE_SKILL_NAME);
+    const materialized = materializeSkillManual(skillDir, {
+      agent: renderToolReference(agentToolDescription, agentToolParams, [AGENT_TOOL_GUIDELINES[2], AGENT_TOOL_GUIDELINES[3]]),
+      steer: renderToolReference(steerToolDescription, steerToolParams),
+      getResult: renderToolReference(getResultToolDescription, getResultToolParams),
+      // Not offered (off, or withdrawn by a collision at session_start, which
+      // runs before this event) — then not documented either.
+      ...(isWorkflowsEnabled()
+        ? { workflow: renderToolReference(workflowToolDescription, workflowToolParams, [WORKFLOW_TOOL_GUIDELINES[1], WORKFLOW_TOOL_GUIDELINES[2]]) }
+        : {}),
+    });
+    if (!materialized) {
+      if (!progressiveManualWarned) {
+        progressiveManualWarned = true;
+        console.warn(
+          `[pi-subagents] progressive mode: could not write the 'subagents' skill under ${getAgentDir()} — the model sees only the tool pointers and cannot read the full documentation. Check permissions and free disk.`,
+        );
+      }
+      return;
+    }
+    return { skillPaths: [skillDir], invocationName: "subagents" };
   });
 
   /**
