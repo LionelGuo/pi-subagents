@@ -203,6 +203,33 @@ describe("progressive prompt disclosure", () => {
       }
     });
 
+    it("documents model overrides only for special requirements, without example models", async () => {
+      const progressive = setup({ toolDescriptionMode: "progressive" });
+      const skillDir = discover(progressive)?.skillPaths?.[0];
+      const agentMd = readFileSync(join(skillDir, "references/Agent.md"), "utf-8");
+      const usageNotes = agentMd.split("## Usage notes\n")[1]?.split("\n## ")[0];
+      const modelReference = agentMd.split("\n").find((line) => line.startsWith("- `model` "));
+      const exampleModels = /\b(haiku|sonnet)\b/i;
+      const parameterPolicy = "Only specify when there is a special requirement.";
+
+      writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ toolDescriptionMode: "full" }));
+      const full = makePi();
+      subagentsExtension(full.pi);
+      try {
+        const modelDescription: string = full.tools.get("Agent").parameters.properties.model.description;
+        expect.soft(modelDescription).toContain(parameterPolicy);
+        expect.soft(modelDescription).not.toMatch(exampleModels);
+        expect.soft(usageNotes).toContain(
+          '- Use model to specify a different model only when there is a special requirement (as "provider/modelId").',
+        );
+        expect.soft(usageNotes).not.toMatch(exampleModels);
+        expect.soft(modelReference).toContain(parameterPolicy);
+        expect.soft(modelReference).not.toMatch(exampleModels);
+      } finally {
+        await full.handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} });
+      }
+    });
+
     it("the other references carry their tool's full description and params", async () => {
       const progressive = setup({ toolDescriptionMode: "progressive" });
       const skillDir = discover(progressive)?.skillPaths?.[0];
