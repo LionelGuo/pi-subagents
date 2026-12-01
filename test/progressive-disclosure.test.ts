@@ -34,6 +34,7 @@ function makePi() {
       registerEntryRenderer: vi.fn(),
       registerFlag: vi.fn(),
       getFlag: vi.fn(),
+      getAllTools: vi.fn(() => [...tools.values()]),
       on: vi.fn((event: string, handler: any) => {
         handlers.set(event, handler);
       }),
@@ -77,7 +78,7 @@ describe("progressive prompt disclosure", () => {
     shutdown = async () => {
       await handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
     };
-    return { tools, handlers };
+    return { pi, tools, handlers };
   }
 
   afterEach(async () => {
@@ -173,10 +174,38 @@ describe("progressive prompt disclosure", () => {
       }
     });
 
-    it("full mode contributes no skill", () => {
-      const r = setup();
-      const result = discover(r);
-      expect(result?.skillPaths ?? []).toHaveLength(0);
+    it("skill exposure moves the workflow-authoring pointer into the manual", () => {
+      const r = setup({ toolDescriptionMode: "progressive", workflowToolExposure: "skill" });
+      const skillDir = discover(r)?.skillPaths?.[0];
+      const wfRef = readFileSync(join(skillDir, "references/SubagentWorkflow.md"), "utf-8");
+      expect(r.tools.get("SubagentWorkflow").description).toBe(POINTER);
+      expect(wfRef).toContain("Before writing a script, load the `workflow-authoring` skill");
+      expect(wfRef).not.toContain("its full text follows");
+    });
+
+    it("the manual does not describe a same-name workflow tool that won registration", async () => {
+      const r = setup({ toolDescriptionMode: "progressive", workflowsEnabled: true, schedulingEnabled: false });
+      r.pi.getAllTools.mockReturnValue([{ name: "SubagentWorkflow", description: "Foreign workflow tool" }]);
+      const notify = vi.fn();
+      await r.handlers.get("session_start")({}, {
+        hasUI: true,
+        ui: { notify, onTerminalInput: vi.fn(), setWidget: vi.fn(), setStatus: vi.fn() },
+      });
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining('already registers a "SubagentWorkflow" tool'), "warning");
+      const skillDir = discover(r)?.skillPaths?.[0];
+      expect(readFileSync(join(skillDir, "SKILL.md"), "utf-8")).not.toContain("SubagentWorkflow");
+    });
+
+    it("a fresh activation without the setting does not inherit progressive mode", async () => {
+      setup({ toolDescriptionMode: "progressive" });
+      writeFileSync(join(tmpDir, ".pi", "subagents.json"), "{}");
+      const full = makePi();
+      subagentsExtension(full.pi);
+      try {
+        expect(discover(full)?.skillPaths ?? []).toHaveLength(0);
+      } finally {
+        await full.handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} });
+      }
     });
 
     it("Agent.md carries the byte-identical full description plus the parameter reference", async () => {
@@ -282,15 +311,15 @@ describe("progressive prompt disclosure", () => {
       try {
         const agentGuidelines: string[] = full.tools.get("Agent").promptGuidelines;
         const workflowGuidelines: string[] = full.tools.get("SubagentWorkflow").promptGuidelines;
-        // Routing: guideline 0/1 of Agent (propensity), 0 of Workflow (which tool).
+        // Agent routing stays in the entry point; the workflow opt-in rule
+        // lives in its own description, not a separate routing guideline.
         expect(skillMd).toContain(agentGuidelines[0]);
         expect(skillMd).toContain(agentGuidelines[1]);
-        expect(skillMd).toContain(workflowGuidelines[0]);
         // Discipline: the rest, inside their tool's reference.
         const agentMd = readFileSync(join(skillDir, "references/Agent.md"), "utf-8");
         for (const g of agentGuidelines.slice(2)) expect(agentMd).toContain(g);
         const wfMd = readFileSync(join(skillDir, "references/SubagentWorkflow.md"), "utf-8");
-        for (const g of workflowGuidelines.slice(1)) expect(wfMd).toContain(g);
+        for (const g of workflowGuidelines) expect(wfMd).toContain(g);
       } finally {
         await full.handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
       }

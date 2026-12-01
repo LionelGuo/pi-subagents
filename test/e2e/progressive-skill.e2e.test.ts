@@ -46,15 +46,17 @@ describe("Progressive disclosure end to end", () => {
     dirs.push(cwd);
 
     let systemPrompt = "";
-    let tools: { name: string; description?: string }[] = [];
+    let tools: ReturnType<typeof getCurrentTools> = [];
     run = await runPrintMode({
       cwd,
       prompt: "Say hi.",
       hold: false,
+      live: false,
+      systemPrompt: false,
       respond: (context) => {
         if (!systemPrompt) {
           systemPrompt = getCurrentSystemPrompt(context.messages);
-          tools = getCurrentTools(context.messages).map((t: any) => ({ name: t.name, description: t.description }));
+          tools = getCurrentTools(context.messages);
         }
         return fauxText("done");
       },
@@ -65,12 +67,17 @@ describe("Progressive disclosure end to end", () => {
     expect(systemPrompt).toContain("<skills>");
     expect(systemPrompt).toContain("<name>subagents</name>");
     expect(systemPrompt).toContain("Read this before calling any of these tools");
+    expect(systemPrompt).toContain("You MUST read the skill 'subagents' before calling any subagent tool.");
+    expect(systemPrompt).not.toContain("For broad codebase exploration or research, spawn Agent");
 
-    // And the declarations the same call received are pointers.
-    const agent = tools.find(t => t.name === "Agent");
-    expect(agent?.description).toBe(POINTER);
-    const workflow = tools.find(t => t.name === "SubagentWorkflow");
-    expect(workflow?.description).toBe(POINTER);
+    // The same request carries the declarations, but not their parameter help.
+    for (const name of ["Agent", "SubagentWorkflow", "get_subagent_result", "steer_subagent"]) {
+      const tool = tools.find(t => t.name === name);
+      expect(tool?.description, name).toBe(POINTER);
+      for (const [parameter, schema] of Object.entries(tool?.parameters.properties ?? {})) {
+        expect(schema, `${name}.${parameter}`).not.toHaveProperty("description");
+      }
+    }
   });
 
   it("full mode ships no skill and the rich Agent description", async () => {
@@ -83,10 +90,11 @@ describe("Progressive disclosure end to end", () => {
       cwd,
       prompt: "Say hi.",
       hold: false,
+      live: false,
       respond: (context) => {
         if (!systemPrompt) {
           systemPrompt = getCurrentSystemPrompt(context.messages);
-          agentDescription = getCurrentTools(context.messages).find((t: any) => t.name === "Agent")?.description ?? "";
+          agentDescription = getCurrentTools(context.messages).find(t => t.name === "Agent")?.description ?? "";
         }
         return fauxText("done");
       },

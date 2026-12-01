@@ -12,6 +12,9 @@
  * session of work it could have done itself. Excess agents in either pool are
  * queued and auto-started as slots free up. Nested children take no slot in
  * either — see `occupiesPoolSlot` / `occupiesForegroundSlot`.
+ *
+ * Nested children are bounded by `maxConcurrentNested` instead, which refuses
+ * rather than queues — see `spawn`.
  */
 
 import { randomUUID } from "node:crypto";
@@ -19,6 +22,7 @@ import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { worktreeLost } from "./agent-record-entry.js";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { assignHandle, handleBase } from "./mention.js";
@@ -44,7 +48,8 @@ export type OnAgentCompact = (record: AgentRecord, info: CompactionInfo) => void
  * double-booked into ancestors (see `nested-tools.ts`) so a hidden child's spend
  * shows up on the record a human can see, which makes those records useless as
  * a basis for anything that must not count a message twice — parent-session
- * accounting above all.
+ * accounting above all. (`AgentRecord.ownUsage` is the per-record figure that
+ * is not double-booked.)
  */
 export type OnAgentUsage = (record: AgentRecord, usage: LifetimeUsage) => void;
 export type CompactionInfo = { reason: "manual" | "threshold" | "overflow"; tokensBefore: number };
@@ -72,6 +77,13 @@ const DEFAULT_MAX_CONCURRENT = 10;
  * cache (#253) — opt in; everyone else keeps today's behaviour exactly.
  */
 const DEFAULT_MAX_CONCURRENT_FOREGROUND = 0;
+
+/**
+ * Default cap on running nested children. Added to a full background pool
+ * (`DEFAULT_MAX_CONCURRENT`) it gives 20, Claude Code's default for
+ * `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`.
+ */
+const DEFAULT_MAX_CONCURRENT_NESTED = 10;
 
 /**
  * How many evicted agents stay addressable by name. Only a bound on memory —
@@ -107,9 +119,7 @@ function assertValidSpawnCwd(cwd: unknown): asserts cwd is string | undefined | 
  * Nested children don't: their parent already holds a slot, so counting (and
  * therefore queueing) them would deadlock a parent that waits on its own child.
  *
- * Note this bounds nothing horizontally — the depth cap limits how DEEP nesting
- * goes, not how WIDE. A parent's only limit on concurrent children is that each
- * spawn costs it a turn, which is unbounded when max turns is unlimited.
+ * How WIDE nesting goes is bounded by `maxConcurrentNested` — see `spawn`.
  */
 function occupiesPoolSlot(
   record: Pick<AgentRecord, "isBackground" | "parentAgentId" | "workflowId">,
@@ -121,10 +131,12 @@ function occupiesPoolSlot(
  * Whether a record is one of the session's own agents, rather than something
  * another agent or a workflow owns.
  *
- * The single definition behind every user-facing surface — the fleet list, the
- * widget, the `/agents` menus, `@handle` resolution, and the completion events
- * and session entries. An owned child reports through its owner, so surfacing
- * it separately would double-count the same work in the places a person reads.
+ * The single definition behind the user-facing surfaces — the widget, `@handle`
+ * resolution, and the completion events and session entries. An owned child
+ * reports through its owner, so surfacing it separately would double-count the
+ * same work in the places a person reads. FleetView and `/agents → Running
+ * agents` are the exceptions: they list Agent-tool children under their parent
+ * (`agentTree`), with no rolled-up figures to double-count.
  */
 export function isTopLevelAgent(
   record: Pick<AgentRecord, "parentAgentId" | "workflowId">,
@@ -195,8 +207,13 @@ interface SpawnOptions {
    * Internal capability, like `resumeSessionFile`: a forged handle would
    * duplicate a live agent's name and make `resolveMention` ambiguous, so
    * `spawnTopLevel` strips it from anything a caller sends.
+   *
+   * `id` keeps the evicted agent's id too, so the id the model already holds
+   * names the reopened conversation (`Agent({ resume })`, a workflow's
+   * `resume`). A name is taken back only while nothing else holds it — see
+   * `reclaimable`.
    */
-  reclaim?: { handle: string; alias?: string };
+  reclaim?: { id?: string; handle?: string; alias?: string };
   model?: Model<any>;
   maxTurns?: number;
   isolated?: boolean;
@@ -236,6 +253,11 @@ interface SpawnOptions {
    * compiled schema. Set only by the workflow host, for `agent({ schema })`.
    */
   structuredOutput?: CompiledSchema;
+  /**
+   * Tools denied to this spawn on top of the agent definition's own list. Set
+   * only by the workflow host, for `agent({ disallowedTools })`.
+   */
+  disallowedTools?: string[];
   /** Isolation mode — "worktree" creates a temp git worktree for the agent. */
   isolation?: IsolationMode;
   /**
@@ -382,6 +404,7 @@ export class AgentManager {
   private onSteered?: OnAgentSteered;
   private maxConcurrent: number;
   private maxConcurrentForeground = DEFAULT_MAX_CONCURRENT_FOREGROUND;
+  private maxConcurrentNested = DEFAULT_MAX_CONCURRENT_NESTED;
   /** Base repos worktrees were created from — so dispose() can prune them all,
    *  not just the parent repo (caller-supplied cwd can target other repos). */
   private worktreeRepos = new Set<string>();
@@ -396,6 +419,13 @@ export class AgentManager {
    * startup failure so a late `awaitStartup` still sees it.
    */
   private startups = new Map<string, Promise<void>>();
+
+  /**
+   * Every `record.promise` that has not settled yet. A settled promise stays on
+   * its record, so this is what tells `isSettling` and `waitForSettled` a run is
+   * over.
+   */
+  private unsettled = new Set<Promise<unknown>>();
 
   /**
    * Evicted agents that can still be reached by name, keyed by handle. Outlives
@@ -468,6 +498,29 @@ export class AgentManager {
     return this.maxConcurrentForeground;
   }
 
+  /** Update the cap on running nested children, over which nested spawns are refused. 0 = unlimited. */
+  setMaxConcurrentNested(n: number) {
+    // Nothing queues on this cap, so a change has nothing to drain.
+    this.maxConcurrentNested = Math.max(0, n);
+  }
+
+  getMaxConcurrentNested(): number {
+    return this.maxConcurrentNested;
+  }
+
+  /**
+   * Running nested children outside workflows — what `maxConcurrentNested`
+   * caps. Read from the records rather than kept as a counter, so no start or
+   * settle path can leak a slot.
+   */
+  private runningNestedCount(): number {
+    let n = 0;
+    for (const record of this.agents.values()) {
+      if (record.status === "running" && record.parentAgentId !== undefined && record.workflowId === undefined) n++;
+    }
+    return n;
+  }
+
   /**
    * Which pool a spawn is charged to, or undefined for one that is charged to
    * neither (nested children, detached non-background spawns).
@@ -513,7 +566,32 @@ export class AgentManager {
     // can fix and retry; the RPC layer converts throws into error envelopes.
     assertValidSpawnCwd(options.cwd);
 
-    const id = randomUUID().slice(0, 17);
+    // Nested fan-out is capped by refusing, not queueing: a nested child cannot
+    // queue — its parent waits on it while holding a slot — so refusing is the
+    // only bound that cannot deadlock. The parent is told to do the work itself,
+    // as Claude Code tells it over CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS. Only
+    // nested children count; top-level agents have their pools, and a
+    // workflow's agents the run's own cap.
+    if (
+      options.parentAgentId !== undefined &&
+      options.workflowId === undefined &&
+      this.maxConcurrentNested > 0 &&
+      this.runningNestedCount() >= this.maxConcurrentNested
+    ) {
+      throw new Error(
+        `Concurrent nested subagent limit reached. You can run ${this.maxConcurrentNested} nested subagents at once. Do not retry. ` +
+          "Complete this task directly with your tools, or if the user wants more, " +
+          "ask them to raise maxConcurrentNested in /agents → Settings.",
+      );
+    }
+
+    // A reclaimed id must not be live: the record would replace the one in the
+    // map, orphaning its run beyond the reach of stop and `abortAll()`.
+    // Callers reopen only what they found evicted; this keeps that true.
+    if (options.reclaim?.id !== undefined && this.agents.has(options.reclaim.id)) {
+      throw new Error(`Agent ${options.reclaim.id} is still in memory, so it cannot be reopened from its saved session.`);
+    }
+    const id = options.reclaim?.id ?? randomUUID().slice(0, 17);
     const abortController = new AbortController();
     const record: AgentRecord = {
       id,
@@ -523,14 +601,16 @@ export class AgentManager {
       // not consume a name a top-level sibling could otherwise take.
       handle: !isTopLevelAgent(options)
         ? undefined
-        // A reclaimed handle is used as-is: it belongs to the conversation this
-        // spawn is reopening, and re-deriving it would lose the numbering.
-        : options.reclaim?.handle ?? assignHandle(handleBase(type), this.takenHandles()),
+        // A reclaimed handle is taken back as-is while it is free: it belongs to
+        // the conversation this spawn is reopening, and re-deriving it would
+        // lose the numbering.
+        : this.reclaimable(options.reclaim?.handle, options.reclaim?.id)
+          ?? assignHandle(handleBase(type), this.takenHandles()),
       description: options.description,
       // Reclaimed here, or filled in below from `name` — in which case it must
       // see the handle this record just took, since both come out of the same
       // namespace.
-      alias: isTopLevelAgent(options) ? options.reclaim?.alias : undefined,
+      alias: isTopLevelAgent(options) ? this.reclaimable(options.reclaim?.alias, options.reclaim?.id) : undefined,
       // Overwritten below when the spawn is actually queued; a foreground spawn
       // that queues flips to "queued" there rather than being guessed at here,
       // since the pool decision needs the finished record.
@@ -539,6 +619,7 @@ export class AgentManager {
       startedAt: Date.now(),
       abortController,
       lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+      ownUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
       compactionCount: 0,
       // Raw tri-state (not coerced to a boolean): true = background, false =
       // foreground (has an inline tool-result surface), undefined = caller never
@@ -556,6 +637,12 @@ export class AgentManager {
       workflowId: options.workflowId,
       maxSubagentDepth: options.maxSubagentDepth,
       rootSessionId: options.rootSessionId,
+      // A reopen continues this file until its session says otherwise (a fork
+      // gets its own, set at session creation). Seeded so a run that fails
+      // before it has a session still names the conversation in its saved
+      // record and tombstone: without it, the next resume would be refused as
+      // never saved.
+      sessionFile: options.resumeSessionFile,
     };
     this.agents.set(id, record);
     // After the insert, so `takenHandles()` already counts this record's own
@@ -747,9 +834,14 @@ export class AgentManager {
     // mentions pass none, and RPC forwards only its caller's value. Workflow
     // children are the exception, as in Claude Code, whose workflow agent()
     // reads only the script's option and ignores the definition's.
-    const isolation = options.workflowId !== undefined
-      ? options.isolation
-      : getAgentConfig(type)?.isolation ?? options.isolation;
+    // A reopen never gets a worktree, as in Claude Code: a fresh copy of HEAD
+    // would not hold the earlier run's edits, and a reopen whose old worktree
+    // held any is refused before it gets here (`reopenTarget`).
+    const isolation = options.resumeSessionFile !== undefined
+      ? undefined
+      : options.workflowId !== undefined
+        ? options.isolation
+        : getAgentConfig(type)?.isolation ?? options.isolation;
     let worktreeCwd: string | undefined;
     if (isolation === "worktree" && isWorktreeIsolationEnabled()) {
       const wt = await createWorktree(pi, baseCwd, id);
@@ -806,6 +898,7 @@ export class AgentManager {
       inheritContext: options.inheritContext,
       thinkingLevel: options.thinkingLevel,
       structuredOutput: options.structuredOutput,
+      disallowedTools: options.disallowedTools,
       resumeSessionFile: options.resumeSessionFile,
       nested: options.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,
@@ -828,6 +921,7 @@ export class AgentManager {
       onTextDelta: options.onTextDelta,
       onAssistantUsage: (usage) => {
         addUsage(record.lifetimeUsage, usage);
+        addUsage(record.ownUsage, usage);
         this.onUsage?.(record, usage);
         options.onAssistantUsage?.(usage);
       },
@@ -961,7 +1055,7 @@ export class AgentManager {
         return "";
       });
 
-    record.promise = promise;
+    this.trackRun(record, promise);
 
     // Notify caller that spawn is complete (record is in the map, promise is set).
     // Called synchronously — onSessionCreated fires asynchronously inside runAgent.
@@ -1015,15 +1109,53 @@ export class AgentManager {
   }
 
   /**
-   * Stop the nested children a settled parent owns. Nested records are hidden
-   * from the UI and only their owner can consume them, so a child outliving its
-   * parent would burn tokens unseen with no way to reach it. Grandchildren are
-   * covered transitively — each abort lands in that child's own settle path.
+   * Stop the nested children a settled parent owns. Only their owner can read
+   * their results, so a child outliving its parent would burn tokens with no
+   * way to reach it. A parent that finishes normally has already waited for its
+   * children (the runner drains them), so this catches the paths that cut the
+   * drain short: a stop, an error, the turn limit. Grandchildren are covered
+   * transitively — each abort lands in that child's own settle path.
    */
   private abortOwnedChildren(parentId: string): void {
     for (const [id, record] of this.agents) {
       if (record.parentAgentId === parentId) this.abort(id);
     }
+  }
+
+  /**
+   * What a child's run is still waiting on: its worktree startup, or the run
+   * itself. Nested children hold no pool slot, so they never queue. A stopped
+   * child stays pending until its run ends, so its result is final when it is
+   * read. Empty once it has settled.
+   */
+  private pendingRun(record: AgentRecord): Promise<unknown>[] {
+    const pending: Promise<unknown>[] = [];
+    const startup = this.startups.get(record.id);
+    if (startup) pending.push(startup);
+    // A foreground resume's promise is not tracked in `unsettled`; its status is.
+    if (record.promise && (record.status === "running" || this.unsettled.has(record.promise))) {
+      pending.push(record.promise);
+    }
+    return pending;
+  }
+
+  /** The nested children `parentId` owns whose runs have settled. */
+  settledChildren(parentId: string): AgentRecord[] {
+    return [...this.agents.values()].filter(r => r.parentAgentId === parentId && this.pendingRun(r).length === 0);
+  }
+
+  /**
+   * Wait until one of `parentId`'s still-running children settles, or finishes
+   * starting up. False at once when none is pending, so a caller can loop on it
+   * until its children are all done.
+   */
+  async waitForChild(parentId: string): Promise<boolean> {
+    const pending = [...this.agents.values()]
+      .filter(r => r.parentAgentId === parentId)
+      .flatMap(r => this.pendingRun(r));
+    if (pending.length === 0) return false;
+    await Promise.race(pending.map(p => p.then(() => {}, () => {})));
+    return true;
   }
 
   /**
@@ -1250,35 +1382,48 @@ export class AgentManager {
     // holds for a resume issued on a call that was cancelled first.
     if (signal?.aborted) this.abort(id);
 
-    try {
-      this.settleOutcome(record, await resumeAgent(record.session, prompt, {
-        type: record.type,
-        maxTurns: options?.maxTurns ?? record.invocation?.maxTurns,
-        onTurnEnd: options?.onTurnEnd,
-        onToolActivity: (activity) => {
-          if (activity.type === "end") record.toolUses++;
-          options?.onToolActivity?.(activity);
-        },
-        onAssistantUsage: (usage) => {
-          addUsage(record.lifetimeUsage, usage);
-          this.onUsage?.(record, usage);
-          options?.onAssistantUsage?.(usage);
-        },
-        onCompaction: (info) => {
-          record.compactionCount++;
-          this.onCompact?.(record, info);
-          options?.onCompaction?.(info);
-        },
-        signal: abortController.signal,
-      }));
-    } catch (err) {
-      this.failResume(record, err);
-    }
-    this.detachParentAbort(record);
+    // `record.promise` is the in-flight run's, as on every other path: left on
+    // the spawn's settled promise, `waitForAll` spins on it without yielding
+    // and `get_subagent_result` with `wait` returns mid-run. Cleanup runs
+    // before it resolves, so no waiter wakes with the turn's children alive.
+    const session = record.session;
+    const run = (async () => {
+      try {
+        this.settleOutcome(record, await resumeAgent(session, prompt, {
+          type: record.type,
+          children: { manager: this, parentAgentId: id },
+          maxTurns: options?.maxTurns ?? record.invocation?.maxTurns,
+          onTurnEnd: options?.onTurnEnd,
+          onToolActivity: (activity) => {
+            if (activity.type === "end") record.toolUses++;
+            options?.onToolActivity?.(activity);
+          },
+          onAssistantUsage: (usage) => {
+            addUsage(record.lifetimeUsage, usage);
+            addUsage(record.ownUsage, usage);
+            this.onUsage?.(record, usage);
+            options?.onAssistantUsage?.(usage);
+          },
+          onCompaction: (info) => {
+            record.compactionCount++;
+            this.onCompact?.(record, info);
+            options?.onCompaction?.(info);
+          },
+          signal: abortController.signal,
+        }));
+      } catch (err) {
+        this.failResume(record, err);
+      }
+      this.detachParentAbort(record);
 
-    // Same contract as the spawn settle paths: children spawned during the
-    // resumed turn must not outlive it — nothing else can see or reach them.
-    this.abortOwnedChildren(id);
+      // Same contract as the spawn settle paths: the resumed turn waited for
+      // its children unless it was cut short, and none may outlive it —
+      // nothing else can reach them.
+      this.abortOwnedChildren(id);
+      return record.result ?? "";
+    })();
+    record.promise = run;
+    await run;
 
     return record;
   }
@@ -1366,7 +1511,7 @@ export class AgentManager {
         try { record.outputCleanup(); } catch { /* ignore */ }
         record.outputCleanup = undefined;
       }
-      // Children spawned during the resumed turn must not outlive it.
+      // Children of a resumed turn cut short must not outlive it.
       this.abortOwnedChildren(id);
       if (occupiesPoolSlot(record)) this.runningBackground--;
       try { this.onComplete?.(record); } catch { /* ignore completion side-effect errors */ }
@@ -1375,6 +1520,7 @@ export class AgentManager {
 
     const promise = resumeAgent(record.session, prompt, {
       type: record.type,
+      children: { manager: this, parentAgentId: id },
       maxTurns: options.maxTurns ?? record.invocation?.maxTurns,
       onTurnEnd: options.onTurnEnd,
       onToolActivity: (activity) => {
@@ -1383,6 +1529,7 @@ export class AgentManager {
       },
       onAssistantUsage: (usage) => {
         addUsage(record.lifetimeUsage, usage);
+        addUsage(record.ownUsage, usage);
         this.onUsage?.(record, usage);
         options.onAssistantUsage?.(usage);
       },
@@ -1404,7 +1551,7 @@ export class AgentManager {
         return "";
       });
 
-    record.promise = promise;
+    this.trackRun(record, promise);
   }
 
   /**
@@ -1451,6 +1598,31 @@ export class AgentManager {
       if (entry.alias) taken.add(entry.alias);
     }
     return taken;
+  }
+
+  /**
+   * `name`, if a reopened agent can take it back. Within one activation that is
+   * always so — tombstoned names are never allocated (`takenHandles`) — but a
+   * resume after a reload reopens from the session's saved record, with no
+   * tombstone holding the name, so a fresh agent may have taken it since. A
+   * name held by a live record, or by another agent's tombstone, stays with
+   * its holder and the reopened agent gets a fresh one.
+   *
+   * `id` is the agent being reopened, when it keeps its own: its tombstone is
+   * the one holding the name, legitimately. The `@handle` path keeps no id and
+   * reopens exactly the tombstone that holds the name, so it skips that check.
+   */
+  private reclaimable(name: string | undefined, id: string | undefined): string | undefined {
+    if (name === undefined) return undefined;
+    for (const record of this.agents.values()) {
+      if (record.handle === name || record.alias === name) return undefined;
+    }
+    if (id !== undefined) {
+      for (const entry of this.tombstones.values()) {
+        if (entry.id !== id && (entry.handle === name || entry.alias === name)) return undefined;
+      }
+    }
+    return name;
   }
 
   /**
@@ -1561,6 +1733,7 @@ export class AgentManager {
       description: record.description,
       sessionFile: record.sessionFile,
       completedAt: record.completedAt ?? Date.now(),
+      worktreeLost: worktreeLost(record) || undefined,
     });
     // Bound the memory a long session can accumulate. Oldest first, since the
     // agent someone still wants to reach is the one they used most recently.
@@ -1575,6 +1748,10 @@ export class AgentManager {
     for (const [id, record] of this.agents) {
       if (record.status === "running" || record.status === "queued") continue;
       if ((record.completedAt ?? 0) >= cutoff) continue;
+      // A nested child runs in memory, so eviction is final, and its parent is
+      // its only reader: keep it while the parent stays. The map is in spawn
+      // order, so the sweep that evicts the parent reaches its children after.
+      if (record.parentAgentId !== undefined && this.agents.has(record.parentAgentId)) continue;
       this.removeRecord(id, record);
     }
   }
@@ -1583,12 +1760,22 @@ export class AgentManager {
    * Remove all completed/stopped/errored records immediately.
    * Called on session start/switch so tasks from a prior session don't persist.
    * Pass skipUnconsumed=true to preserve records the LLM hasn't read yet
-   * (resultConsumed=false) — they will be evicted by the 10-minute cleanup timer instead.
+   * (resultConsumed=false) — they will be evicted by the 10-minute cleanup timer instead
+   * (a nested child, once its parent is gone).
+   * An unread nested child is spared only while its parent stays: the parent
+   * is its only reader (collecting it, or the runner's drain, marks it read).
    */
   clearCompleted(skipUnconsumed = false): void {
     for (const [id, record] of this.agents) {
       if (record.status === "running" || record.status === "queued") continue;
       if (skipUnconsumed && !record.resultConsumed) continue;
+      this.removeRecord(id, record);
+    }
+    // One pass reaches grandchildren too: the map is in spawn order, so a
+    // parent is visited, and removed, before its children.
+    for (const [id, record] of this.agents) {
+      if (record.status === "running" || record.status === "queued") continue;
+      if (record.parentAgentId === undefined || this.agents.has(record.parentAgentId)) continue;
       this.removeRecord(id, record);
     }
     // Unconditional: both callers are session boundaries (`session_start` and
@@ -1630,6 +1817,69 @@ export class AgentManager {
       }
     }
     return count;
+  }
+
+  /**
+   * Resolve once `id`'s run and the runs of every agent it owns, directly or
+   * transitively, have settled — true then, or false if `timeoutMs` passes
+   * first. Unlike `waitForAll`, it reads promises, not status: `abort()` marks
+   * a record "stopped" at once, while a tool call that ignores the signal can
+   * still be running, and only the promise says when it is not (#443).
+   *
+   * Loops until a pass finds nothing unsettled: a descendant can be spawned,
+   * and a record resumed with a new promise, while the tree unwinds.
+   */
+  async waitForSettled(id: string, timeoutMs: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); });
+    const settled = (async () => {
+      for (let pending = this.unsettledInTree(id); pending.length > 0; pending = this.unsettledInTree(id)) {
+        await Promise.allSettled(pending);
+      }
+      return true;
+    })();
+    try {
+      return await Promise.race([settled, expired]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Whether anything in `id`'s tree — the agent itself or an agent it owns,
+   * transitively — is still starting up or running, whatever its status says.
+   * A stopped agent reads true until the tool call that ignored the abort ends.
+   */
+  isSettling(id: string): boolean {
+    return this.unsettledInTree(id).length > 0;
+  }
+
+  /** The startups and runs in `id`'s tree that have not settled yet. */
+  private unsettledInTree(id: string): Promise<unknown>[] {
+    const pending: Promise<unknown>[] = [];
+    for (const record of this.agents.values()) {
+      if (!this.isInTree(record, id)) continue;
+      const startup = this.startups.get(record.id);
+      if (startup) pending.push(startup);
+      if (record.promise && this.unsettled.has(record.promise)) pending.push(record.promise);
+    }
+    return pending;
+  }
+
+  /** Set `record.promise`, and track it in `unsettled` until it settles. */
+  private trackRun(record: AgentRecord, promise: Promise<string>): void {
+    record.promise = promise;
+    this.unsettled.add(promise);
+    const done = () => { this.unsettled.delete(promise); };
+    promise.then(done, done);
+  }
+
+  /** Whether `record` is `rootId` itself or one of the agents it owns. */
+  private isInTree(record: AgentRecord, rootId: string): boolean {
+    for (let r: AgentRecord | undefined = record; r; r = r.parentAgentId ? this.agents.get(r.parentAgentId) : undefined) {
+      if (r.id === rootId) return true;
+    }
+    return false;
   }
 
   /** Wait for all running and queued agents to complete (including queued ones). */

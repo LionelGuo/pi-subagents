@@ -2,19 +2,18 @@
  * manual-layer.ts — the progressive-disclosure surfaces (ADR 0001).
  *
  * Progressive mode (`toolDescriptionMode: "progressive"`) keeps the routing
- * layer resident — four pointer descriptions, one routing guideline, the skill
- * listing — and moves the full documentation into a per-session materialized
- * `subagents` skill: this repo's "manual layer" (GLOSSARY.md). Disclosure then
- * happens by conversation append (the model reads SKILL.md as a tool result),
- * so the request prefix never changes mid-session and no provider cache
- * invalidates.
+ * layer resident — short tool descriptions, one routing guideline, the skill
+ * listing — and moves the full documentation into a materialized `subagents`
+ * skill: this repo's "manual layer" (GLOSSARY.md). Reading the skill appends a
+ * tool result to the conversation without changing the system prompt or tool
+ * declarations. A deferred Workflow keeps its own description instead.
  *
  * The content invariant this module exists to uphold: **the union of the
  * resident declarations and the reference files contains every sentence the
  * full-mode surface contains** — same sentences, order may differ, none
  * rewritten. It holds by construction because the reference files are built
  * from the SAME sources the full-mode registration uses: the tool-description
- * builders, the parameter schemas, and the guideline consts below. Nothing is
+ * builders, the parameter schemas, and the guideline text below. Nothing is
  * retyped here.
  *
  * This module owns text and file layout only. It never touches pi, registers
@@ -25,9 +24,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-/**
- * The one sentence every tool description becomes in progressive mode.
- */
+/** Description for declared tools whose full text lives in the manual. */
 export const PROGRESSIVE_POINTER = "Read the skill 'subagents' before calling this tool.";
 
 /** The skill's name — also its directory name and the name the model is told to read. */
@@ -35,31 +32,31 @@ export const PROGRESSIVE_SKILL_NAME = "subagents";
 
 /**
  * The single resident guideline in progressive mode: when to delegate, plus the
- * MUST-read instruction that routes into the manual. It compresses the four
- * bullets below on purpose — those move into SKILL.md, this one stays in every
- * request.
+ * MUST-read instruction that routes into the manual. The other Agent
+ * guidelines below move into the skill and its Agent reference.
  */
 export const PROGRESSIVE_ROUTING_GUIDELINE =
   "Delegate self-contained multi-step work to subagents — parallel independent queries, broad codebase exploration or research, or work whose large results would flood your context. You MUST read the skill 'subagents' before calling any subagent tool.";
 
 /**
  * The Agent tool's prompt guidelines in every other mode — and, in progressive
- * mode, the "When to delegate" / "Call discipline" sections of SKILL.md. One
- * const, two surfaces: the invariant test asserts the same object reaches both.
+ * mode, the "When to delegate" section of SKILL.md and the "Call discipline"
+ * section of the Agent reference.
  */
-export const AGENT_TOOL_GUIDELINES: string[] = [
-  "Use Agent with specialized agents when the task matches an agent type's description. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing — if you delegate research to a subagent, do not also perform the same searches yourself.",
-  "For broad codebase exploration or research, spawn Agent with an appropriate subagent_type (e.g. Explore). Otherwise use direct tools (read, grep, find) when the target is already known.",
-  "When an agent runs in the background, you will be notified on completion — do not poll or sleep waiting for it. Continue with other work instead.",
-  "Trust but verify: an agent's summary describes intent, not outcome. When an agent writes or edits code, check the actual changes before reporting work as done.",
-] as const;
+export function agentToolGuidelines(hasExplore: boolean): [string, string, string, string] {
+  return [
+    "Use Agent with specialized agents when the task matches an agent type's description. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing — if you delegate research to a subagent, do not also perform the same searches yourself.",
+    `For broad codebase exploration or research, spawn Agent with an appropriate subagent_type${hasExplore ? " (e.g. Explore)" : ""}. Otherwise use direct tools (read, grep, find) when the target is already known.`,
+    "When an agent runs in the background, you will be notified on completion — do not poll or sleep waiting for it. Continue with other work instead.",
+    "Trust but verify: an agent's summary describes intent, not outcome. When an agent writes or edits code, check the actual changes before reporting work as done.",
+  ];
+}
 
 /**
  * The SubagentWorkflow tool's prompt guidelines — same dual role as
- * {@link AGENT_TOOL_GUIDELINES}.
+ * {@link agentToolGuidelines}.
  */
 export const WORKFLOW_TOOL_GUIDELINES: string[] = [
-  "Use SubagentWorkflow when the number of agents depends on something discovered at runtime, when work flows through stages, or when findings should be independently verified. Use Agent for one delegated task or a handful you can name up front.",
   "Prefer `pipeline` over `parallel` — a barrier costs wall-clock whenever the stages are unevenly sized.",
   "A workflow runs in the background and notifies you when it finishes — do not poll or sleep waiting for it.",
 ] as const;
@@ -130,16 +127,14 @@ export function renderToolReference(
  * skill listing pi shows; the body carries only what the model needs BEFORE it
  * has picked a tool — routing propensity and the tool one-liners — and ends by
  * pointing at the per-tool references, where tool semantics and call discipline
- * live (see {@link renderToolReference}). The guideline consts are the same
- * objects the full-mode promptGuidelines use, so nothing is retyped.
- * `includeWorkflow` drops the SubagentWorkflow rows when the tool is not
- * offered (workflows off, or withdrawn after a collision) so the manual never
- * documents a tool the model cannot call.
+ * live (see {@link renderToolReference}). It reuses the full-mode guidelines.
+ * `includeWorkflow` lists the workflow only when its tool points at this
+ * manual, not when it is unavailable or has its own deferred description.
  */
-export function renderSkillMd(includeWorkflow: boolean): string {
+export function renderSkillMd(includeWorkflow: boolean, agentRoutingGuidelines: string[]): string {
   return `---
 name: ${PROGRESSIVE_SKILL_NAME}
-description: Spawn, steer, and collect results from autonomous subagents (Agent, steer_subagent, get_subagent_result, SubagentWorkflow). Read this before calling any of these tools — required. Covers when to delegate and full parameter semantics.
+description: Spawn, steer, and collect results from autonomous subagents (Agent, steer_subagent, get_subagent_result${includeWorkflow ? ", SubagentWorkflow" : ""}). Read this before calling any of these tools — required. Covers when to delegate and full parameter semantics.
 ---
 
 Read this file, then the reference file for the tool you are about to call — both are required before a first call.
@@ -153,12 +148,8 @@ ${includeWorkflow ? `- \`SubagentWorkflow\` — ${TOOL_SNIPPETS.workflow}. Only 
 
 ## When to delegate
 
-${AGENT_TOOL_GUIDELINES[0]}
+${agentRoutingGuidelines.join("\n\n")}
 
-${AGENT_TOOL_GUIDELINES[1]}
-${includeWorkflow ? `
-${WORKFLOW_TOOL_GUIDELINES[0]}
-` : ""}
 ## References — read first
 
 - \`references/Agent.md\` — agent types, call discipline, full parameter semantics, writing the prompt.
@@ -178,10 +169,11 @@ ${includeWorkflow ? "- `references/SubagentWorkflow.md` — the scripting model,
  */
 export function materializeSkillManual(
   dir: string,
+  agentRoutingGuidelines: string[],
   rendered: { agent: string; steer: string; getResult: string; workflow?: string },
 ): boolean {
   const files: Record<string, string> = {
-    "SKILL.md": renderSkillMd(rendered.workflow !== undefined),
+    "SKILL.md": renderSkillMd(rendered.workflow !== undefined, agentRoutingGuidelines),
     "references/Agent.md": rendered.agent,
     "references/steer_subagent.md": rendered.steer,
     "references/get_subagent_result.md": rendered.getResult,

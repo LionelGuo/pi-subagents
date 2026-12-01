@@ -41,3 +41,17 @@ caching is disturbed.
 - Failure modes accepted by design: a model that skips the skill and calls anyway gets
   schema-level validation but no semantic guidance; compaction can evict read skill
   content while the pointer sentences stay resident for re-reading.
+
+## Upstream integration
+
+Upstream later added `workflowToolExposure` for `SubagentWorkflow` only. With
+progressive mode and the default `"inline"` exposure, the upstream description and
+bundled authoring guide live in `references/SubagentWorkflow.md`; `"skill"`
+keeps upstream's pointer to the bundled guide there instead. With `"deferred"`,
+pi's `tool_search` loads the normal workflow tool and its full inline reference,
+so the generated `subagents` skill does not include it. Only reading the manual,
+not loading a deferred tool, leaves the tool declarations unchanged.
+
+This decision applies to the main session's orchestration guidelines and tool
+declarations, not pi's base system prompt, project instructions, or nested-agent
+tool descriptions.
